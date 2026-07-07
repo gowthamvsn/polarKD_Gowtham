@@ -697,9 +697,15 @@ def tabulate_paper(pdf_path: str | Path, compare_llm: bool = False) -> dict:
             print(f"[tabulator]   places    : none detected")
 
     # ── Time range ────────────────────────────────────────────────────────────
-    # Frequency-based selection over the paper body (reference list trimmed so its
-    # page/year ranges don't compete) — see _extract_time_range.
-    start, end, tnote = _extract_time_range(_trim_refs(full_text)[:200000])
+    # Frequency-based selection over the paper body — see _extract_time_range.
+    # Trim the reference list so its page/year ranges don't compete, but if
+    # trimming would gut the paper (a spuriously-early "References" line in a long
+    # PDF cut it to a fraction of its size), fall back to the full text so the
+    # study period isn't lost.
+    time_body = _trim_refs(full_text)
+    if len(time_body) < 0.4 * len(full_text):
+        time_body = full_text
+    start, end, tnote = _extract_time_range(time_body)
     if start is not None:
         result["time_start"] = start
         result["time_end"] = end
