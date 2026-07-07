@@ -185,6 +185,10 @@ _JOURNAL_DOI_PREFIXES = {
     "10.1061",  # ASCE (American Society of Civil Engineers)
     "10.2151",  # Journal of the Meteorological Society of Japan
     "10.12952", # Elementa: Science of the Anthropocene (pre-AGU prefix)
+    "10.48550", # arXiv preprints
+    "10.1103",  # American Physical Society (Phys. Rev. Lett., etc.)
+    "10.31223", # EarthArXiv preprints
+    "10.2314",  # K10plus/GVK catalog (tech reports, not datasets)
 }
 
 # DOI prefixes that are definitely data repositories — always keep these
@@ -283,7 +287,19 @@ _NOT_DATASET_EXACT = {
     "doc", "dic", "toc", "poc", "tdn", "rdoc", "dom",
     "measurements", "samples", "data", "results", "analysis",
     "soil literature", "aquatic literature",
+    # Data-table row/column labels (statistics-table artifact, seen in tc-18-1259-2024:
+    # a table comparing lead-fraction (LF) products by mean/stddev/coeff-of-variation)
+    "lfdiv", "lfmodis", "lfheli_tir", "lfpmw", "lfcs2", "lflkf",
+    "lflkffraction", "lflkfpixel", "lfclassified_sar",
+    "classified_sar", "heli_tir", "pmw", "c2absolute", "sar image",
+    "div lf", "div lkf", "lf with div lkf",
 }
+
+# Reject LLM names that look like data-table cells rather than natural-language
+# dataset names -- e.g. "classified_SAR" (underscore), "accu.div" (dotted lowercase
+# compound), "LF5×accu.div" (multiplication sign). These show up when an LLM
+# chunk lands on a validation/statistics table and reads row labels as dataset names.
+_TABLE_CELL_RE = re.compile(r'_|[×✕]|^[a-z]+\.[a-z]+$')
 
 
 def _is_likely_dataset(name: str) -> bool:
@@ -302,6 +318,8 @@ def _is_likely_dataset(name: str) -> bool:
     if _JOURNAL_CITATION_RE.search(n):
         return False
     if _FUNDING_RE.search(n):
+        return False
+    if _TABLE_CELL_RE.search(n):
         return False
     # Reject suspiciously long names (> 250 chars) — usually multi-grant strings
     if len(n) > 250:
@@ -345,11 +363,91 @@ _JOURNAL_URL_DOMAINS = {
 }
 
 
+# ── Online DOI classification (authoritative; replaces prefix guessing) ───────
+# A DOI's *registration agency* is a strong signal: DataCite registers
+# data/software, Crossref registers articles/books/proceedings. We only consult
+# the network for DOIs whose prefix is in NEITHER hardcoded list (the ones that
+# would otherwise be blindly kept). Known prefixes stay instant and offline.
+# Results are cached to disk so each DOI is looked up at most once, ever.
+# Set HARVESTER_DOI_ONLINE=0 to force fully-offline behaviour.
+_DOI_ONLINE_CHECK = os.getenv("HARVESTER_DOI_ONLINE", "1") != "0"
+_DOI_CACHE_PATH = os.path.join(os.path.dirname(__file__), ".doi_class_cache.json")
+_doi_class_cache: Optional[dict] = None
+
+_DATACITE_DATA_TYPES = {"dataset", "collection", "software"}
+_DATACITE_TEXT_TYPES = {"text", "journalarticle", "conferencepaper", "preprint",
+                        "book", "bookchapter", "dissertation", "report", "peerreview"}
+
+
+def _load_doi_cache() -> dict:
+    global _doi_class_cache
+    if _doi_class_cache is None:
+        try:
+            with open(_DOI_CACHE_PATH, encoding="utf-8") as f:
+                _doi_class_cache = json.load(f)
+        except Exception:
+            _doi_class_cache = {}
+    return _doi_class_cache
+
+
+def _classify_doi_online(doi: str) -> str:
+    """Ask the DOI registrar what this DOI actually is.
+
+    Returns 'data', 'journal', or 'unknown' (network failure / inconclusive).
+    Cached to disk. Never raises.
+    """
+    doi = doi.lower().strip()
+    cache = _load_doi_cache()
+    if doi in cache:
+        return cache[doi]
+
+    result = "unknown"
+    try:
+        ra = requests.get(f"https://doi.org/doiRA/{doi}", timeout=6).json()
+        agency = ""
+        if isinstance(ra, list) and ra and isinstance(ra[0], dict):
+            agency = str(ra[0].get("RA", "")).lower()
+        if agency == "datacite":
+            d = requests.get(f"https://api.datacite.org/dois/{doi}", timeout=6).json()
+            rt = str(((d.get("data", {}) or {}).get("attributes", {}) or {})
+                     .get("types", {}).get("resourceTypeGeneral", "")).lower()
+            if rt in _DATACITE_DATA_TYPES:
+                result = "data"
+            elif rt in _DATACITE_TEXT_TYPES:
+                result = "journal"
+            else:
+                result = "data"          # unlabelled DataCite record → lean data
+        elif agency == "crossref":
+            d = requests.get(f"https://api.crossref.org/works/{doi}", timeout=6).json()
+            ctype = str((d.get("message", {}) or {}).get("type", "")).lower()
+            result = "data" if ctype in ("dataset", "database") else "journal"
+    except Exception:
+        result = "unknown"
+
+    cache[doi] = result
+    try:
+        with open(_DOI_CACHE_PATH, "w", encoding="utf-8") as f:
+            json.dump(cache, f)
+    except Exception:
+        pass
+    return result
+
+
 def _is_data_doi(doi: str) -> bool:
     prefix = doi.split("/")[0].lower()
     if prefix in _DATA_REPO_DOI_PREFIXES:
-        return True   # explicitly known data repo — always keep
-    return prefix not in _JOURNAL_DOI_PREFIXES
+        return True            # explicitly known data repo — always keep, no network
+    if prefix in _JOURNAL_DOI_PREFIXES:
+        return False           # explicitly known journal — always reject, no network
+    # Unknown prefix: the old code blindly kept it (source of journal false
+    # positives like 10.1051). Ask the registrar instead.
+    if _DOI_ONLINE_CHECK:
+        cls = _classify_doi_online(doi)
+        if cls == "data":
+            return True
+        if cls == "journal":
+            return False
+    return True                # offline / inconclusive → historical default (keep)
 
 
 def _is_journal_url(url: str) -> bool:
@@ -363,9 +461,17 @@ def _is_journal_url(url: str) -> bool:
             return True
         # doi.org resolver pointing at a journal article — treat as journal URL
         if domain == "doi.org":
+            mfull = re.search(r'doi\.org/(10\.\d{4,9}/[^\s\)\(\],\'"<>]+)', url, re.IGNORECASE)
             m = re.search(r'doi\.org/(10\.\d{4,9})', url, re.IGNORECASE)
-            if m and m.group(1).lower() in _JOURNAL_DOI_PREFIXES:
+            prefix = m.group(1).lower() if m else None
+            if prefix in _JOURNAL_DOI_PREFIXES:
                 return True
+            if prefix in _DATA_REPO_DOI_PREFIXES:
+                return False
+            # Unknown prefix — ask the registrar (same logic as _is_data_doi)
+            if prefix and _DOI_ONLINE_CHECK and mfull:
+                if _classify_doi_online(mfull.group(1).rstrip('.,;:')) == "journal":
+                    return True
         return False
     except Exception:
         return False

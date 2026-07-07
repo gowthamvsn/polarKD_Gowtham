@@ -174,6 +174,7 @@ _STOP_NAMES = frozenset({
     "content", "contents", "tests", "threshold", "species", "interval",
     "value", "values", "range", "ranges", "region", "regions",
     "explanatory", "freshened", "depths", "standard", "bottom", "top",
+    "dataset", "datasets",
     # Statistical / methodological terms
     "variation", "variance", "percentage", "fraction", "proportion",
     "difference", "differences", "anomaly", "anomalies", "average",
@@ -207,6 +208,95 @@ _YEAR_RANGE_RE = re.compile(
 )
 
 _SINGLE_YEAR_RE = re.compile(r"\b(1[89]\d{2}|20[0-3]\d)\b")
+
+# Same as _YEAR_RANGE_RE but capturing the separator so we can tell a spelled
+# "to"/"through" (a stated period, e.g. "1950 to 2021") from a bare dash.
+# Not-preceded/followed-by-digit instead of \b: PDF text often runs words into
+# numbers ("winter2019-2020"), where \b (letter|digit boundary) would not match.
+_YEAR_RANGE_SEP_RE = re.compile(
+    r"(?<!\d)(1[89]\d{2}|20[0-3]\d)\s*([–\-]|to|through|until|thru)\s*"
+    r"(1[89]\d{2}|20[0-3]\d)(?!\d)"
+)
+
+# A year-range that is really a journal citation's "volume, pages" (e.g.
+# "Geophys. Res. Lett., 41, 2011–2018") or explicit page markers. Detected by the
+# text immediately BEFORE the first year.
+_CITATION_PAGE_RE = re.compile(
+    r"(?:,\s*\d{1,4}\s*,|\bpp?\.\s*\d{0,4}|\bvol\.?\s*\d{1,4}\s*,?|\bno\.?\s*\d{1,4}\s*,?)\s*$",
+    re.IGNORECASE,
+)
+
+# Substrings (matched WITHOUT word boundaries because PDF text often glues words
+# together, e.g. "thisstudy") that mark a range as the study's OWN period.
+_STUDY_CUE = ("this study", "thisstudy", "study period", "studyperiod",
+              "our study", "ourstudy", "we use", "weuse", "we analy", "weanaly",
+              "we simulate", "conclusion", "in this")
+
+# Distinctive observation-window cues — deliberately NARROW (expedition/season/
+# month, plus "during"). Broad words like "from"/"over"/"between"/"study" are
+# excluded on purpose: they fire on climate-trend ranges and citations ("per
+# decade over 1968-2022", "CASES Study in 2003-2004") and would create false
+# study periods. A singly-stated range next to one of these still counts.
+_PERIOD_CUE = ("during", "winter", "summer", "spring", "autumn", "expedition",
+               "campaign", "cruise", "deployed", "deployment", "fieldwork",
+               "overwinter", "january", "february", "march", "april", "june",
+               "july", "august", "september", "october", "november", "december")
+
+
+def _extract_time_range(text: str) -> tuple[int | None, int | None, str]:
+    """Pick the study/data time window from a paper.
+
+    Strategy (see validation 2026-07-07): the old min/max-over-all-year-ranges rule
+    leaked citation years and journal page ranges into the answer. Instead we:
+      1. drop year-ranges that are journal "volume, pages" citations;
+      2. count the remaining plausible ranges — a study's own data period is stated
+         repeatedly, so the most-frequent exact (start, end) pair wins;
+      3. break ties toward a range flagged as the study's own, then the wider span.
+    If no plausible range survives we return (None, None) rather than guess, so
+    paleo / single-year / undated papers correctly get no range.
+    """
+    from collections import Counter
+    counts: Counter = Counter()
+    study_pairs: set[tuple[int, int]] = set()
+    period_pairs: set[tuple[int, int]] = set()
+    dropped = 0
+    for m in _YEAR_RANGE_SEP_RE.finditer(text):
+        a, b = int(m.group(1)), int(m.group(3))
+        lo, hi = min(a, b), max(a, b)
+        if hi - lo > 130 or hi < 1850:          # implausible for a data window
+            continue
+        before = text[max(0, m.start() - 45):m.start()]
+        if _CITATION_PAGE_RE.search(before):    # journal volume/pages, not years
+            dropped += 1
+            continue
+        counts[(lo, hi)] += 1
+        ctx = (before + text[m.end():m.end() + 15]).lower()
+        if any(c in ctx for c in _STUDY_CUE):
+            study_pairs.add((lo, hi))
+        if any(c in ctx for c in _PERIOD_CUE):
+            period_pairs.add((lo, hi))
+    # A real study period is stated more than once OR sits next to a study/period
+    # cue. A single, uncued range is almost always bibliography scatter — don't guess.
+    eligible = [p for p in counts
+                if counts[p] >= 2 or p in study_pairs or p in period_pairs]
+    if not eligible:
+        return None, None, (f"no repeated/cued range "
+                            f"({len(counts)} lone range(s), {dropped} page-cite dropped)")
+
+    def rank(pair: tuple[int, int]):
+        lo, hi = pair
+        cue = (2 if pair in study_pairs else 0) + (1 if pair in period_pairs else 0)
+        return (counts[pair] + cue, hi - lo)
+
+    best = max(eligible, key=rank)
+    if best in study_pairs:
+        tag = "study-cued"
+    elif counts[best] >= 2:
+        tag = f"most frequent x{counts[best]}"
+    else:
+        tag = "period-cued"
+    return best[0], best[1], f"{tag}; {len(counts)} distinct range(s), {dropped} page-cite dropped"
+
 
 _SECTION_RE = re.compile(
     r"^\s*(?:\d+\.?\s*)?"
@@ -302,12 +392,28 @@ _POLAR_PLACE_RE = re.compile(
 )
 
 
+# A place name that sits at the tail of an author-affiliation address, e.g.
+# "Geophysical Institute, Fairbanks, Alaska." — an institution word, then a city,
+# then our place. This is a bibliography address, not the study region. Kept tight
+# (requires the "…, City," shape right before the place) so it won't drop a real
+# study place that merely follows a "University"/"Institute" mention in prose.
+_AFFILIATION_RE = re.compile(
+    r"(?:Institute|University|Department|Laborator|Observatory|College|"
+    r"Academy|Faculty|Division)[^.]{0,30},\s*[A-Za-z.\-]+,\s*$",
+    re.IGNORECASE,
+)
+
+
 def _places_keywords(text: str) -> list[str]:
     """Fast keyword-based polar location extraction — more reliable than NER for place names."""
+    body = _trim_refs(text)[:80000]
     seen: set[str] = set()
     out: list[str] = []
-    for m in _POLAR_PLACE_RE.finditer(_trim_refs(text)[:80000]):
+    for m in _POLAR_PLACE_RE.finditer(body):
         val = m.group(1).strip()
+        # Skip places that are the tail of an author-affiliation address.
+        if _AFFILIATION_RE.search(body[max(0, m.start() - 45):m.start()]):
+            continue
         key = re.sub(r"\s+", " ", val).strip()
         # Normalise "Antarctic" → "Antarctica" when both might appear
         canonical = {"Antarctic": "Antarctica"}.get(key, key)
@@ -442,6 +548,31 @@ def _get_nlp():
     return _nlp if _nlp else None
 
 
+# reject spaCy GPE false positives that are really cited authors. Checked
+# against EVERY occurrence of the candidate in the document, not just the one
+# spaCy happened to tag — column-joined PDFs scatter the same surname across
+# many contexts and only some are citations.
+_AUTHOR_CITE_RE = re.compile(
+    r'^\s*(?:'
+    r'et\s*al'                          # "Krumpen et al"
+    r'|,?\s*[A-Z]\.'                    # "Krumpen, T." (initials)
+    r'|\(\s*(?:19|20)\d{2}'             # "Krumpen (2021)"
+    r'|,?\s*personal\s*communica'       # "Hutchings, personal communication"
+    r'|,?\s*pers\.?\s*comm'             # "Hutchings, pers. comm."
+    r'|\s+and\s+[A-Z][a-z]+,?\s*\(?\s*(?:19|20)\d{2}'  # "Krumpen and Hutchings (2020)"
+    r')',
+    re.IGNORECASE,
+)
+
+
+def _is_author_citation(name: str, doc_text: str) -> bool:
+    """True if any occurrence of `name` in the document is in a citation context."""
+    for m in re.finditer(re.escape(name), doc_text):
+        if _AUTHOR_CITE_RE.match(doc_text[m.end():m.end() + 35]):
+            return True
+    return False
+
+
 def _places_ner(text: str) -> list[str]:
     nlp = _get_nlp()
     if not nlp:
@@ -457,12 +588,21 @@ def _places_ner(text: str) -> list[str]:
             "Sect", "Figs", "Fig", "Tab", "Eq", "Ref", "Refs", "App",  # section/figure refs
             "Polygon", "Polygons", "Station", "Delta", "Source",        # geometry / generic nouns
             "Carbon", "Nitrogen", "Oxygen", "Hydrogen",                 # element names (not places)
+            "NSIDC", "NASA", "NOAA", "ESA", "AMSR", "NCEP", "ECMWF",     # org/product acronyms
+            "EUMETSAT", "JAXA", "Copernicus",
         })
+        # Bare compass directions are not place names on their own ("East"), but
+        # keep compound forms ("East Siberian Sea", "Central Arctic").
+        _BARE_DIR = frozenset({"East", "West", "North", "South",
+                               "Eastern", "Western", "Northern", "Southern", "Central"})
         first_tok = val.split()[0]
         if (len(val) >= 4
                 and val[0].isupper()                          # must start uppercase
                 and not (val.isupper() and " " not in val and len(val) <= 6)  # short acronym: HCSL, NSF
-                and first_tok not in _NER_STOP               # section/figure abbreviations
+                and val not in _BARE_DIR                       # bare compass direction
+                # camelCase single token = extraction fragment, e.g. "SAiC" (⊂ MOSAiC)
+                and not (" " not in val and re.search(r"[a-z][A-Z]", val))
+                and first_tok not in _NER_STOP               # section/figure/org abbreviations
                 and not re.search(r"\d", val)
                 and not re.search(r"^[A-Z]\.", val)
                 and not re.search(r"[A-Z]\.[,\s]", val)
@@ -479,7 +619,12 @@ def _places_ner(text: str) -> list[str]:
                 and not re.search(                            # single-author (YYYY) pattern
                     r"\(\s*(?:19|20)\d{2}",
                     doc.text[ent.end_char:ent.end_char + 25]
-                )):
+                )
+                and not re.search(                            # reference-list entry:
+                    r"^,\s*[A-Z]\.(?:\s*[A-Z]\.)?\s*[,:]",     # "Krumpen, T.," / "Hutchings, J. K.:"
+                    doc.text[ent.end_char:ent.end_char + 15]
+                )
+                and not _is_author_citation(val, doc.text)):  # any citation context in doc
             seen.add(val)
             out.append(val)
     return out[:10]
@@ -552,48 +697,23 @@ def tabulate_paper(pdf_path: str | Path, compare_llm: bool = False) -> dict:
             print(f"[tabulator]   places    : none detected")
 
     # ── Time range ────────────────────────────────────────────────────────────
-    pairs = _YEAR_RANGE_RE.findall(section_text) or _YEAR_RANGE_RE.findall(full_text)
-    if pairs:
-        # Cascading filter to strip historical-context references:
-        #   Level 1: both years ≥ 2000 AND span ≤ 60yr   (modern observational data)
-        #   Level 2: both years ≥ 1950 AND span ≤ 80yr   (satellite/instrument era)
-        #   Level 3: both years ≥ 1900 AND span ≤ 100yr  (instrumental record)
-        #   Fallback: all pairs (paleo / historical papers)
-        int_pairs = [(int(a), int(b)) for a, b in pairs]
-        filters = [
-            (lambda a, b: min(a, b) >= 2000 and abs(b - a) <= 60, "pre-2000/wide pairs excluded"),
-            (lambda a, b: min(a, b) >= 1950 and abs(b - a) <= 80, "pre-1950/wide pairs excluded"),
-            (lambda a, b: min(a, b) >= 1900 and abs(b - a) <= 100, "pre-1900/wide pairs excluded"),
-        ]
-        use_pairs = int_pairs
-        note = ""
-        for filt, label in filters:
-            filtered = [(a, b) for a, b in int_pairs if filt(a, b)]
-            if filtered:
-                use_pairs = filtered
-                if len(filtered) < len(int_pairs):
-                    note = f"  ({len(int_pairs) - len(filtered)} {label})"
-                break
-        years = [y for p in use_pairs for y in p]
-        result["time_start"] = min(years)
-        result["time_end"] = max(years)
-        print(f"[tabulator]   time      : {result['time_start']}–{result['time_end']}  "
-              f"({len(pairs)} year-range mention(s){note})")
+    # Frequency-based selection over the paper body (reference list trimmed so its
+    # page/year ranges don't compete) — see _extract_time_range.
+    start, end, tnote = _extract_time_range(_trim_refs(full_text)[:200000])
+    if start is not None:
+        result["time_start"] = start
+        result["time_end"] = end
+        print(f"[tabulator]   time      : {start}–{end}  ({tnote})")
     else:
+        # Fall back to a compact cluster of single years before giving up.
         singles = sorted(set(int(y) for y in _SINGLE_YEAR_RE.findall(section_text)))
-        if singles:
-            span = singles[-1] - singles[0]
-            if span <= 20:
-                # Compact span → likely a data period, not bibliography scatter
-                result["time_start"] = singles[0]
-                result["time_end"] = singles[-1]
-                print(f"[tabulator]   time      : {result['time_start']}–{result['time_end']}  "
-                      f"(single years only, {len(singles)} found)")
-            else:
-                print(f"[tabulator]   time      : not detected from single years "
-                      f"({singles[0]}–{singles[-1]}, {span}yr span too wide — likely bibliography)")
+        if singles and singles[-1] - singles[0] <= 20:
+            result["time_start"] = singles[0]
+            result["time_end"] = singles[-1]
+            print(f"[tabulator]   time      : {singles[0]}–{singles[-1]}  "
+                  f"(single years only, {len(singles)} found)")
         else:
-            print(f"[tabulator]   time      : not detected")
+            print(f"[tabulator]   time      : not detected  ({tnote})")
 
     # ── Variables ─────────────────────────────────────────────────────────────
     variables: list[dict] = []
