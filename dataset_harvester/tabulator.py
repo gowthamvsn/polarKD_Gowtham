@@ -192,17 +192,6 @@ _STOP_NAMES = frozenset({
     "tropical", "compiled", "typical",
 })
 
-_COORD_BBOX_RE = re.compile(
-    r"(\d{1,3}(?:\.\d+)?)\s*°\s*([NS])"
-    r"[,\s–\-to]+"
-    r"(\d{1,3}(?:\.\d+)?)\s*°\s*([NS])"
-    r"[,\s;and–\-]*"
-    r"(\d{1,3}(?:\.\d+)?)\s*°\s*([EW])"
-    r"[,\s–\-to]+"
-    r"(\d{1,3}(?:\.\d+)?)\s*°\s*([EW])",
-    re.IGNORECASE,
-)
-
 _YEAR_RANGE_RE = re.compile(
     r"\b(1[89]\d{2}|20[0-3]\d)\s*[–\-to]+\s*(1[89]\d{2}|20[0-3]\d)\b"
 )
@@ -337,6 +326,33 @@ def _target_sections(text: str) -> tuple[str, bool]:
 def _trim_refs(text: str) -> str:
     m = _REF_RE.search(text)
     return text[:m.start()] if m else text
+
+
+# Section headers that mark the end of the introduction — study area, methods,
+# results, discussion, conclusions. Anything from these onward is citation-heavy
+# (prior work, comparison regions) and is NOT read for location detection.
+_INTRO_END_RE = re.compile(
+    r"^\s*(?:\d+\.?\s*)?"
+    r"(study\s+(?:area|site|region)|"
+    r"data(?:\s+and\s+methods?)?|methods?(?:\s+and\s+materials?)?|"
+    r"materials?\s+and\s+methods?|measurements?|observations?|"
+    r"datasets?|variables?|parameters?|results?|discussion|conclusions?)\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _title_abstract_intro(text: str) -> str:
+    """Title + abstract + introduction ONLY — the only place a paper reliably
+    states its own study location. Methods/Results/Discussion/References cite
+    many other regions (prior studies, comparisons) and cause location leaks
+    (e.g. "Canada"/"Alaska" on an Antarctic-focused paper), so we deliberately
+    don't read past the introduction for location detection."""
+    end_match = _INTRO_END_RE.search(text)
+    if end_match:
+        return text[:end_match.start()]
+    # No structured section headers found — fall back to an early window
+    # (title/abstract/intro reliably fall within a paper's first ~4000 chars).
+    return text[:4000]
 
 
 # ── Polar keyword location search (faster + more reliable than NER alone) ────
@@ -635,7 +651,7 @@ def _places_ner(text: str) -> list[str]:
 def tabulate_paper(pdf_path: str | Path, compare_llm: bool = False) -> dict:
     """
     Return a Panoply-style dict for one PDF:
-    {paper, location, coords, time_start, time_end, variables: [{name, acronym, unit}]}
+    {paper, location, time_start, time_end, variables: [{name, unit}]}
     """
     pdf_path = Path(pdf_path)
     print(f"\n[tabulator] {'─' * 60}")
@@ -644,7 +660,6 @@ def tabulate_paper(pdf_path: str | Path, compare_llm: bool = False) -> dict:
     result: dict = {
         "paper": pdf_path.name,
         "location": None,
-        "coords": None,
         "time_start": None,
         "time_end": None,
         "variables": [],
@@ -662,39 +677,33 @@ def tabulate_paper(pdf_path: str | Path, compare_llm: bool = False) -> dict:
     print(f"[tabulator]   sections  : {len(section_text):,} chars  "
           f"({'targeted' if not _section_fallback else 'fallback — no section headers found'})")
 
-    # ── Coordinates ───────────────────────────────────────────────────────────
-    m = _COORD_BBOX_RE.search(section_text) or _COORD_BBOX_RE.search(full_text)
-    if m:
-        la1, d1, la2, d2, lo1, d3, lo2, d4 = m.groups()
-        result["coords"] = f"{la1}°{d1}–{la2}°{d2}, {lo1}°{d3}–{lo2}°{d4}"
-        result["location"] = result["coords"]
-        print(f"[tabulator]   coords    : {result['coords']}  [regex]")
+    # ── Place names: title/abstract/intro ONLY, keyword regex first, NER as ──
+    # supplement. Restricting to the intro is deliberate: Methods/Results/
+    # Discussion/References cite many other regions (prior studies, comparison
+    # sites) and were the source of location leaks on single-region papers.
+    intro_text = _title_abstract_intro(full_text)
+    print(f"[tabulator]   intro     : {len(intro_text):,} chars  (title/abstract/introduction only)")
+    kw_places = _places_keywords(intro_text)
+    ner_places = _places_ner(intro_text)
+    # Supplement with NER only when keyword detection is sparse
+    if len(kw_places) < 3:
+        seen_lc: set[str] = {p.lower() for p in kw_places}
+        for p in ner_places:
+            p_lower = p.lower()
+            # Skip NER entries that contain (or are contained by) a keyword result
+            if any(kw.lower() in p_lower or p_lower in kw.lower()
+                   for kw in kw_places):
+                continue
+            if p_lower not in seen_lc:
+                kw_places.append(p)
+                seen_lc.add(p_lower)
+    places = kw_places[:5]
+    if places:
+        source = "keyword" if kw_places else "spaCy NER"
+        result["location"] = ", ".join(places)
+        print(f"[tabulator]   places    : {result['location']}  [{source}+NER, {len(kw_places)} found]")
     else:
-        print(f"[tabulator]   coords    : not found — falling back to keyword/NER")
-
-    # ── Place names: keyword regex first, NER as supplement ──────────────────
-    if not result["location"]:
-        kw_places = _places_keywords(full_text)
-        ner_places = _places_ner(section_text)
-        # Supplement with NER only when keyword detection is sparse
-        if len(kw_places) < 3:
-            seen_lc: set[str] = {p.lower() for p in kw_places}
-            for p in ner_places:
-                p_lower = p.lower()
-                # Skip NER entries that contain (or are contained by) a keyword result
-                if any(kw.lower() in p_lower or p_lower in kw.lower()
-                       for kw in kw_places):
-                    continue
-                if p_lower not in seen_lc:
-                    kw_places.append(p)
-                    seen_lc.add(p_lower)
-        places = kw_places[:5]
-        if places:
-            source = "keyword" if kw_places else "spaCy NER"
-            result["location"] = ", ".join(places)
-            print(f"[tabulator]   places    : {result['location']}  [{source}+NER, {len(kw_places)} found]")
-        else:
-            print(f"[tabulator]   places    : none detected")
+        print(f"[tabulator]   places    : none detected")
 
     # ── Time range ────────────────────────────────────────────────────────────
     # Frequency-based selection over the paper body — see _extract_time_range.
@@ -739,7 +748,7 @@ def tabulate_paper(pdf_path: str | Path, compare_llm: bool = False) -> dict:
                                 key = (name_cell.lower()[:25], unit_cell)
                                 if key not in seen_keys:
                                     seen_keys.add(key)
-                                    variables.append({"name": name_cell, "acronym": "", "unit": unit_cell, "source": "table"})
+                                    variables.append({"name": name_cell, "unit": unit_cell, "source": "table"})
                                     table_count += 1
     except Exception:
         pass
@@ -813,22 +822,18 @@ def tabulate_paper(pdf_path: str | Path, compare_llm: bool = False) -> dict:
                 stop_skipped += 1
                 continue
             if _valid_unit(inner):
-                # No expansion context in direct-unit match — store empty acronym
                 key = (name_raw.lower()[:25], inner)
                 if key not in seen_keys:
                     seen_keys.add(key)
-                    variables.append({"name": name_raw, "acronym": "", "unit": inner, "source": label})
+                    variables.append({"name": name_raw, "unit": inner, "source": label})
                     accepted += 1
             else:
                 parts = re.split(r"[,;\s]+", inner)
                 if parts and _valid_unit(parts[-1]):
-                    # first part is an acronym if uppercase 2-8 chars AND differs from name
-                    acr = (parts[0] if re.match(r"^[A-Z]{2,8}$", parts[0])
-                                       and parts[0].lower() != name_raw.lower() else "")
-                    key = (acr or name_raw.lower()[:25], parts[-1])
+                    key = (name_raw.lower()[:25], parts[-1])
                     if key not in seen_keys:
                         seen_keys.add(key)
-                        variables.append({"name": name_raw, "acronym": acr, "unit": parts[-1], "source": label})
+                        variables.append({"name": name_raw, "unit": parts[-1], "source": label})
                         accepted += 1
         rejected = candidates - accepted - cid_skipped - stop_skipped
         parts = []
@@ -856,8 +861,7 @@ def tabulate_paper(pdf_path: str | Path, compare_llm: bool = False) -> dict:
     heuristic_total = len(variables)
     print(f"[tabulator]   total     : {heuristic_total} variable(s) from heuristics")
     for v in variables:
-        acr = f" ({v['acronym']})" if v["acronym"] else ""
-        print(f"[tabulator]     {v['name']}{acr}  [{v['unit']}]  via {v['source']}")
+        print(f"[tabulator]     {v['name']}  [{v['unit']}]  via {v['source']}")
 
     # Pass 3 — LLM fallback (always runs in compare mode; otherwise only when heuristics silent)
     if not os.getenv("AZURE_OPENAI_KEY"):
@@ -901,7 +905,7 @@ def tabulate_paper(pdf_path: str | Path, compare_llm: bool = False) -> dict:
                 continue
             seen_keys.add(key)
             llm_seen_names.append(name_lower)
-            entry = {"name": name, "acronym": "", "unit": unit, "source": "llm"}
+            entry = {"name": name, "unit": unit, "source": "llm"}
             variables.append(entry)
             llm_accepted.append(entry)
             new_from_llm += 1

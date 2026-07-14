@@ -1974,7 +1974,7 @@ elif uploaded_files and len(uploaded_files) > 0:
             _icon = "◎" if _has_vars else "○"
 
             with st.expander(f"{_icon} {_paper_label}", expanded=False):
-                _c1, _c2, _c3 = st.columns(3)
+                _c1, _c2 = st.columns(2)
                 with _c1:
                     st.markdown('<span class="section-label">Study Area</span>', unsafe_allow_html=True)
                     st.markdown(
@@ -1982,12 +1982,6 @@ elif uploaded_files and len(uploaded_files) > 0:
                         unsafe_allow_html=True,
                     )
                 with _c2:
-                    st.markdown('<span class="section-label">Coordinates</span>', unsafe_allow_html=True)
-                    st.markdown(
-                        f'<div class="polar-info-row">{_tr.get("coords") or "Not detected"}</div>',
-                        unsafe_allow_html=True,
-                    )
-                with _c3:
                     st.markdown('<span class="section-label">Time Range</span>', unsafe_allow_html=True)
                     _t_start = _tr.get("time_start")
                     _t_end = _tr.get("time_end")
@@ -2004,7 +1998,6 @@ elif uploaded_files and len(uploaded_files) > 0:
                     _rows = [
                         {
                             "Variable": v["name"],
-                            "Acronym": v["acronym"] or "—",
                             "Unit": v["unit"],
                             "Source": v.get("source", "—"),
                         }
@@ -2016,7 +2009,6 @@ elif uploaded_files and len(uploaded_files) > 0:
                         hide_index=True,
                         column_config={
                             "Variable": st.column_config.TextColumn("Variable", width="large"),
-                            "Acronym": st.column_config.TextColumn("Acronym", width="small"),
                             "Unit": st.column_config.TextColumn("Unit", width="small"),
                             "Source": st.column_config.TextColumn("Source", width="small"),
                         },

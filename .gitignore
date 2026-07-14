@@ -66,6 +66,8 @@ logs/
 *.ppt
 *.xlsx
 *.docx
+*.md
+*.ptx
 
 # Scripts not for repo
 make_ppt.py
@@ -83,4 +85,5 @@ PHASE1_INTEGRATION_COMPLETE.md
 phase1_integration_complete.md
 week5_progress.ptx
 *.ptx
-
+dataset_harvester/.doi_class_cache.json
+PIPELINE_EXPLAINED.md

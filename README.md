@@ -1,21 +1,15 @@
-# PDF to Knowledge Graph Generator
+# PolarKD — Polar Knowledge Discovery Toolkit
 
-A local, private, and intelligent system to extract keywords and semantic relationships from uploaded research PDFs and generate an interactive Knowledge Graph.
-Built with Streamlit, Neo4j, Ollama, GPT-4o-mini, and PyVis.
+An intelligent, server-deployable system to extract keywords, semantic relationships, and datasets from polar climate research PDFs, generate interactive Knowledge Graphs, and provide RAG-based Q&A over uploaded documents.
+Built with Streamlit, Neo4j, Ollama, GPT-4o-mini/Azure OpenAI, PyVis, and a custom dataset harvesting pipeline (PANGAEA, Zenodo).
 
 ## Table of Contents
 
 - [Overview](#overview)
 - [Features](#features)
 - [Tech Stack](#tech-stack)
-- [GitHub Setup Instructions](#github-setup-instructions)
-  - [1. Clone the Repository](#1-clone-the-repository)
-  - [2. Create a Virtual Environment](#2-create-a-virtual-environment)
-  - [3. Install Dependencies](#3-install-dependencies)
-  - [4. Configure Environment Variables](#4-configure-environment-variables)
-  - [5. Install and Run Ollama](#5-install-and-run-ollama)
-  - [6. Setup Neo4j Aura](#6-setup-neo4j-aura)
-  - [7. Run the Streamlit App](#7-run-the-streamlit-app)
+- [Deployment — Linux Server (Recommended)](#deployment--linux-server-recommended)
+- [GitHub Setup Instructions (Local)](#github-setup-instructions-local)
 - [Project Folder Structure](#project-folder-structure)
 - [How It Works](#how-it-works)
 - [Graph Visualization Modes](#graph-visualization-modes)
@@ -23,7 +17,6 @@ Built with Streamlit, Neo4j, Ollama, GPT-4o-mini, and PyVis.
 - [Key Components](#key-components)
 - [Example Workflow](#example-workflow)
 - [Future Enhancements](#future-enhancements)
-- [Example Flow](#example-flow)
 - [Author](#author)
 - [Final Notes](#final-notes)
 
@@ -31,8 +24,9 @@ Built with Streamlit, Neo4j, Ollama, GPT-4o-mini, and PyVis.
 
 ## Overview
 
-This project allows users to upload one or more research papers (PDFs), automatically extract the key concepts, and generate an interactive Knowledge Graph.
-It uses advanced keyword extraction (TF-IDF, YAKE, KeyBERT), GPT-4o-mini for intelligent dataset extraction with PRIMARY/CITED classification, and LLM-based relation extraction (using multiple Ollama models) to build meaningful graphs for scientific documents. The system also includes a RAG-based Q&A module for querying uploaded documents.
+PolarKD lets users upload polar climate research papers (PDFs), automatically extract key concepts and dataset references, and generate interactive Knowledge Graphs. The system is deployed on a shared Linux research server (UNT `ci-l-84cl144.is.unt.edu`) and accessed via VS Code Remote SSH + SSH tunnelling.
+
+It uses advanced keyword extraction (TF-IDF, YAKE, KeyBERT), Azure OpenAI / GPT-4o-mini for intelligent dataset extraction with PRIMARY/CITED classification, and LLM-based relation extraction (Ollama models) to build meaningful graphs. A built-in dataset harvesting pipeline resolves, downloads, and previews referenced datasets directly from PANGAEA and Zenodo — including automatic expansion of multi-dataset collections. The system also includes a RAG-based Q&A module for querying uploaded documents.
 
 ![Main Interface](Knowledge_graph/images/main_interface.png)
 *Main interface showing PDF upload, GPT-4 dataset extraction options, keyword filtering, and model/graph type selection*
@@ -62,7 +56,16 @@ It uses advanced keyword extraction (TF-IDF, YAKE, KeyBERT), GPT-4o-mini for int
   - Displays filtering statistics (Original, Variables Kept, Non-Variables Removed)
   - Expandable details section showing which keywords were filtered and why
   - Improves graph quality by focusing on scientific variables
-### Dataset Extraction (GPT-4o-mini)
+### Dataset Harvesting Pipeline
+
+- Automatic extraction of dataset references from uploaded PDFs (regex + LLM, parallel)
+- Deduplication of mentions across chunks; URL resolution to PANGAEA / Zenodo canonical links
+- Downloadability check per dataset: Downloadable / Collection / Login required / Homepage only
+- **Collection expansion**: PANGAEA parent records (multi-dataset collections) show a "📂 List Child Datasets" button — scrapes the PANGAEA collection page to list all child datasets with direct links; parallel HEAD checks mark each child as downloadable or not
+- **Download to disk**: Downloads the dataset file to the server; PANGAEA returns ZIP files which are auto-extracted to their inner `.tab` files
+- **First-10-rows preview**: After download, the first 10 rows of the data are shown inline as an interactive table; PANGAEA's `/* ... */` metadata header is automatically skipped; gzip/ZIP detection handles compressed responses
+
+### Dataset Extraction (Azure OpenAI / GPT-4o-mini)
 
 - Automatic classification of datasets as PRIMARY (created by authors) or CITED (from other sources)
 - Extraction of dataset metadata: source name, variables, time period, location, usage description, citation info
@@ -123,12 +126,12 @@ It uses advanced keyword extraction (TF-IDF, YAKE, KeyBERT), GPT-4o-mini for int
 
 ## Tech Stack
 
-- Python 3.10+
-- Streamlit (Frontend App)
+- Python 3.12 (conda env `carelens` on Linux server)
+- Streamlit (Frontend App — `frontend_light_v4.py`)
 - pdfplumber (PDF Text Extraction)
 - NLTK, spaCy (Text Cleaning)
 - TF-IDF, YAKE, KeyBERT (Keyword Extraction)
-- OpenAI GPT-4o-mini (Dataset Extraction with PRIMARY/CITED Classification)
+- Azure OpenAI / GPT-4.1-mini (Dataset Extraction with PRIMARY/CITED Classification)
 - Ollama with Multiple Model Support:
   - mistral:7b (Default for relation extraction)
   - qwen2.5:7b
@@ -137,11 +140,45 @@ It uses advanced keyword extraction (TF-IDF, YAKE, KeyBERT), GPT-4o-mini for int
 - Neo4j Aura (Graph Storage with Enhanced Dataset Support)
 - PyVis (Interactive Graph Visualization with Hub-Based Expansion)
 - SentenceTransformers (Semantic Scoring and Document Embeddings for RAG)
+- requests + zipfile (Dataset Harvesting — PANGAEA & Zenodo)
 - python-dotenv (Environment Variable Management)
 
 ---
 
-## GitHub Setup Instructions
+## Deployment — Linux Server (Recommended)
+
+The app runs on the UNT research server. Connect via VS Code Remote SSH.
+
+### SSH Config (Windows: `C:\Users\<you>\.ssh\config`)
+```
+Host unt-server
+    HostName ci-l-84cl144.is.unt.edu
+    User students\<netid>
+```
+Connect in VS Code: `Ctrl+Shift+P` → Remote-SSH: Connect to Host → `unt-server`
+
+### Run on the server
+```bash
+# Activate conda environment
+mamba activate carelens
+
+# Pull latest code
+cd /mnt/storage/salif/polarKD_Gowtham
+git pull origin main
+
+# Start the app
+streamlit run Knowledge_graph/Code/frontend_light_v4.py --server.port 8502
+```
+
+### View in local browser (SSH tunnel — run on Windows)
+```bash
+ssh -L 8502:localhost:8502 unt-server
+```
+Then open `http://localhost:8502`
+
+---
+
+## GitHub Setup Instructions (Local)
 
 ### 1. Clone the Repository
 ```bash
@@ -213,17 +250,31 @@ streamlit run frontend_light.py
 ## Project Folder Structure
 
 ```bash
-pdf-knowledge-graph/
-├── .env                        # Environment variables (OpenAI API key, Neo4j credentials)
-├── Code/
-│   ├── frontend_light.py       # Main Streamlit app with dialog-based model selection
-│   ├── keywords_extraction.py  # Keyword and relation extraction with Ollama integration
-│   ├── dataset_extraction_gpt4.py  # GPT-4o-mini dataset extractor with PRIMARY/CITED classification
-│   ├── neo4j_storage.py        # Neo4j connector with hub-based graph visualization
-│   ├── qa_module.py            # RAG-based Q&A system for document queries
-│   ├── storing.py              # Optional CLI mode to process PDFs
-│   └── requirements.txt        # Python dependencies
-└── README.md                   # Project documentation
+polarKD_Gowtham/
+├── Knowledge_graph/
+│   ├── Code/
+│   │   ├── frontend_light_v4.py        # Main Streamlit app (dataset harvesting + KG + Q&A)
+│   │   ├── keywords_extraction.py      # Keyword and relation extraction (Ollama)
+│   │   ├── neo4j_storage.py            # Neo4j connector with hub-based graph visualization
+│   │   ├── qa_module.py                # RAG-based Q&A system
+│   │   └── frontend_dataset_display.py # Pluggable dataset UI components
+│   ├── downloads/                      # Downloaded datasets (PANGAEA, Zenodo)
+│   ├── docs/                           # Research PDFs for testing
+│   └── .env                            # Neo4j + Azure OpenAI credentials
+├── dataset_harvester/
+│   ├── extractor.py                    # Iteration 1 — PDF dataset reference extractor
+│   ├── deduplicator.py                 # Iteration 2 — Deduplication engine
+│   ├── resolver.py                     # Iteration 2 — URL resolver (PANGAEA, Zenodo)
+│   ├── downloader.py                   # Iteration 3 — Download orchestrator
+│   └── downloaders/
+│       ├── pangaea.py                  # PANGAEA downloader (handles ZIP extraction)
+│       ├── zenodo.py                   # Zenodo CSV/text downloader
+│       ├── generic.py                  # Generic HTTP downloader with retry
+│       └── manifest.py                 # Download manifest / status tracking
+├── ITERATION_LOG.md                    # Development iteration history
+├── SETUP_NOTES.md                      # Server setup, troubleshooting, quick reference
+├── requirements.txt
+└── README.md
 ```
 
 ---
@@ -603,19 +654,15 @@ Upload PDFs → Select Model → Process for Q&A → Ask Questions → Get Conte
 
 ## Future Enhancements
 
+- Data redistribution: users see dataset names only — server downloads and visualizes on their behalf (no direct user download)
+- User dataset upload via UI for visualization
+- Variable tabulation from papers in Panoply-NASA format (location, time, variables with units)
+- Server requirements documentation for infrastructure scaling (Dr. Ali / Jacob)
 - OCR support for scanned PDFs using Tesseract
 - Interactive graph editing (merging/splitting nodes, manual relation addition)
-- Fine-tune Ollama models for specific scientific domains
-- Automatic summarization of graphs with key insights
 - Cross-document relationship discovery in Q&A (linking information across papers)
-- Export Q&A conversations and insights to PDF/Word
-- Advanced dataset linking: Identify when multiple papers use the same dataset
-- Temporal analysis: Track dataset usage trends over time across paper collections
 - Export graph in additional formats (GraphML, GEXF, JSON-LD)
-- Batch processing mode for processing large paper collections
-- Custom extraction rules for domain-specific dataset formats
-- Integration with dataset repositories (Zenodo, Figshare, etc.)
-- Full-fledged web application with user authentication and multi-user support
+- Batch processing mode for large paper collections
 
 ---
 
@@ -661,9 +708,9 @@ Upload PDFs → Select Model → Process for Q&A → Ask Questions → Get Conte
 
 ## Author
 
-**Ajith Kumar Dugyala**
-Email: ajithdugyala@gmail.com
-Location: Denton, Texas, USA
+**Gowtham Venugopal Sundara Narayanan**
+Email: mastergowtham1906@gmail.com
+University of North Texas, Denton, TX
 
 ---
 
