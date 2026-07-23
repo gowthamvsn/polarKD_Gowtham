@@ -23,6 +23,7 @@ from causal_discovery import (
 import os
 import sys
 import re
+import time
 import base64
 from io import BytesIO
 import io
@@ -118,18 +119,33 @@ def check_downloadable(r):
     if repo == "pangaea" or "pangaea" in (r.resolved_url or "").lower():
         pid = _pangaea_id(r)
         if pid:
-            try:
-                resp = requests.head(
-                    f"https://doi.pangaea.de/10.1594/PANGAEA.{pid}?format=textfile",
-                    timeout=5, allow_redirects=True
-                )
-                if resp.status_code == 200:
-                    return "yes", "Downloadable", "PANGAEA tab-separated file"
-                if resp.status_code == 503:
-                    return "yes", "Downloadable", "PANGAEA file (server busy — download will retry)"
+            last_status = None
+            for attempt in range(3):
+                try:
+                    resp = requests.head(
+                        f"https://doi.pangaea.de/10.1594/PANGAEA.{pid}?format=textfile",
+                        timeout=8, allow_redirects=True,
+                        headers={"User-Agent": "arctic-dataset-harvester/1.0"},
+                    )
+                    last_status = resp.status_code
+                    if resp.status_code == 200:
+                        return "yes", "Downloadable", "PANGAEA file"
+                    if resp.status_code in (429, 500, 502, 503, 504):
+                        # Transient server-side issue — not proof it's a
+                        # collection, just busy/rate-limited. Retry.
+                        time.sleep(1.5 * (attempt + 1))
+                        continue
+                    break
+                except requests.exceptions.RequestException:
+                    last_status = None
+                    time.sleep(1.5 * (attempt + 1))
+            if last_status in (400, 404):
+                # Only a durable "not a single downloadable file" response
+                # implies a parent/collection record — anything else (429,
+                # 5xx, timeouts) is a transient hiccup, not evidence of
+                # having child datasets.
                 return "collection", "Collection", "Parent record — contains child datasets"
-            except Exception:
-                return "unknown", "Unknown", "Could not reach PANGAEA"
+            return "unknown", "Unknown", "Could not reach PANGAEA (may be temporarily busy)"
     if repo == "zenodo" or "zenodo" in (r.resolved_url or "").lower():
         zid = _zenodo_id(r)
         if zid:
@@ -2297,9 +2313,13 @@ elif uploaded_files and len(uploaded_files) > 0 and st.session_state.get("extrac
                             if _c_res_key in st.session_state:
                                 _c_ok, _c_data = st.session_state[_c_res_key]
                                 if _c_ok == "ok":
-                                    st.success(f"{len(_c_data)} file(s) saved (auto-converted to CSV):")
+                                    st.success(f"{len(_c_data)} file(s) saved (auto-converted to CSV where applicable):")
                                     for _cfpath in _c_data:
                                         st.code(_cfpath)
+                                        _c_ext_check = os.path.splitext(_cfpath.lower())[1]
+                                        if _c_ext_check not in _CSV_EXTS:
+                                            st.info(f"Binary/unsupported format ({_c_ext_check or 'unknown'}) — saved to disk but not previewable as a table.")
+                                            continue
                                         _cdf = _preview_file(_cfpath)
                                         if _cdf is not None and not _cdf.empty:
                                             st.caption(f"First {len(_cdf)} row(s) — {os.path.basename(_cfpath)}")
@@ -2343,9 +2363,13 @@ elif uploaded_files and len(uploaded_files) > 0 and st.session_state.get("extrac
                 if result_key in st.session_state.dl_results:
                     ok, data = st.session_state.dl_results[result_key]
                     if ok == "ok":
-                        st.success(f"{len(data)} file(s) saved to disk (auto-converted to CSV):")
+                        st.success(f"{len(data)} file(s) saved to disk (auto-converted to CSV where applicable):")
                         for fpath in data:
                             st.code(fpath)
+                            _ext_check = os.path.splitext(fpath.lower())[1]
+                            if _ext_check not in _CSV_EXTS:
+                                st.info(f"Binary/unsupported format ({_ext_check or 'unknown'}) — saved to disk but not previewable as a table.")
+                                continue
                             df_preview = _preview_file(fpath)
                             if df_preview is not None and not df_preview.empty:
                                 st.caption(f"First {len(df_preview)} row(s) — {os.path.basename(fpath)}")

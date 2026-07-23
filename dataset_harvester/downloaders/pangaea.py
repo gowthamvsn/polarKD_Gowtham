@@ -17,6 +17,32 @@ from .generic import download_file
 
 _BASE = "https://doi.pangaea.de"
 
+# Magic-byte prefixes for binary formats PANGAEA sometimes serves even from
+# the ?format=textfile endpoint (e.g. moorings datasets backed by HDF5).
+_BINARY_MAGIC = {
+    b"\x89HDF": ".h5",    # HDF5 / NetCDF4
+    b"CDF\x01": ".nc",    # NetCDF classic
+    b"CDF\x02": ".nc",    # NetCDF 64-bit offset
+}
+
+
+def _sniff_binary_ext(path: str) -> str | None:
+    """Inspect the first few KB of a downloaded file and return an
+    appropriate extension if it's a known/likely binary format, else None
+    if it looks like text."""
+    with open(path, "rb") as f:
+        head = f.read(4096)
+    for magic, ext in _BINARY_MAGIC.items():
+        if head.startswith(magic):
+            return ext
+    if b"\x00" in head:
+        return ".bin"
+    try:
+        head.decode("utf-8")
+    except UnicodeDecodeError:
+        return ".bin"
+    return None
+
 
 def _pangaea_id_from_url(url: str) -> str | None:
     # e.g. https://doi.pangaea.de/10.1594/PANGAEA.123456
@@ -99,5 +125,12 @@ def download(url: str = None, doi: str = None, accession: str = None,
         os.remove(path)
         print(f"     Decompressed gzip → {os.path.basename(out_path)}")
         return [out_path]
+
+    bin_ext = _sniff_binary_ext(path)
+    if bin_ext:
+        new_path = os.path.splitext(path)[0] + bin_ext
+        os.rename(path, new_path)
+        print(f"     Detected binary format ({bin_ext}) — saved as {os.path.basename(new_path)}")
+        return [new_path]
 
     return [path]
