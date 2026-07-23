@@ -18,12 +18,17 @@ _API_BASE = "https://zenodo.org/api"
 
 def _record_id_from_url(url: str) -> str | None:
     m = re.search(r'zenodo\.org/(?:record|records)/(\d+)', url, re.IGNORECASE)
-    return m.group(1) if m else None
+    if m:
+        return m.group(1)
+    # Resolver form, e.g. "https://doi.org/10.5281/zenodo.1234567" — the
+    # resolver often stores the DOI link itself in the URL field and leaves
+    # the doi field empty, so this needs to work on a bare URL too.
+    return _record_id_from_doi(url)
 
 
 def _record_id_from_doi(doi: str) -> str | None:
-    # DOI like 10.5281/zenodo.1234567
-    m = re.search(r'zenodo\.(\d+)$', doi, re.IGNORECASE)
+    # DOI like 10.5281/zenodo.1234567, possibly with a doi.org/ prefix
+    m = re.search(r'zenodo\.(\d+)\b', doi, re.IGNORECASE)
     return m.group(1) if m else None
 
 

@@ -113,6 +113,10 @@ _UNIT_PATTERNS = [
     r"kg\s*/?\s*m[2²]\s*/?\s*(?:yr|d)?",
     # Time rates
     r"yr[⁻\-]?1", r"/\s*yr", r"d[⁻\-]?1", r"/\s*d",
+    # Paleoclimate / geochronology time units
+    r"ka(?:\s*BP)?", r"Ma(?:\s*BP)?", r"kyr(?:\s*BP)?",
+    # Velocity: m a⁻¹ / m a-1 (meters per annum, common in glaciology)
+    r"m\s+a[⁻\-]1", r"km\s+a[⁻\-]1",
     # Water quality
     r"NTU", r"FTU",
     # Radioactivity
@@ -182,14 +186,24 @@ _STOP_NAMES = frozenset({
     # Adjective compounds / descriptive phrases masquerading as variables
     "low-salinity", "number", "samples", "clasts", "assemblage",
     "surface", "waters", "explanatory",
-    # Geographic / topographic nouns (location descriptors, not measurement variables)
-    "glacier", "basin", "fjord", "coast", "shelf", "peninsula", "island",
-    "ice", "sheet", "outlet", "tributary", "channel", "bay",
-    "summit", "mount", "mountain", "ridge", "peak", "nunatak", "range",
-    "slope", "plateau", "valley", "divide",
+    # Generic geographic/topographic nouns — rejected as STANDALONE names only
+    # (moved to _GEO_NOUNS below; NOT used in first/last-word checks so that
+    # compound variable names like "ice thickness", "glacier velocity" are kept)
+    "fjord", "coast", "peninsula",
+    "summit", "mount", "mountain", "ridge", "peak", "nunatak",
+    "plateau", "valley", "divide",
     # Adjectives that start descriptive phrases
     "although", "despite", "relative", "freshening", "warming",
     "tropical", "compiled", "typical",
+})
+
+# Geographic/topographic terms that are OK as part of a compound variable name
+# (e.g. "ice thickness", "glacier velocity") but not as a standalone name.
+# Only used for exact-match rejection — NOT checked as first/last word.
+_GEO_NOUNS = frozenset({
+    "glacier", "basin", "island", "shelf", "bay",
+    "ice", "sheet", "outlet", "tributary", "channel",
+    "slope", "range",
 })
 
 _YEAR_RANGE_RE = re.compile(
@@ -203,7 +217,7 @@ _SINGLE_YEAR_RE = re.compile(r"\b(1[89]\d{2}|20[0-3]\d)\b")
 # Not-preceded/followed-by-digit instead of \b: PDF text often runs words into
 # numbers ("winter2019-2020"), where \b (letter|digit boundary) would not match.
 _YEAR_RANGE_SEP_RE = re.compile(
-    r"(?<!\d)(1[89]\d{2}|20[0-3]\d)\s*([–\-]|to|through|until|thru)\s*"
+    r"(?<!\d)(1[89]\d{2}|20[0-3]\d)\s*([–\-]|to|through|until|thru|and)\s*"
     r"(1[89]\d{2}|20[0-3]\d)(?!\d)"
 )
 
@@ -214,6 +228,28 @@ _CITATION_PAGE_RE = re.compile(
     r"(?:,\s*\d{1,4}\s*,|\bpp?\.\s*\d{0,4}|\bvol\.?\s*\d{1,4}\s*,?|\bno\.?\s*\d{1,4}\s*,?)\s*$",
     re.IGNORECASE,
 )
+
+# The paper's own running self-citation footer, e.g.
+# "Earth Syst. Sci. Data, 14, 4901-4921, 2022" — a page range (too big to be a
+# year, so _YEAR_RANGE_SEP_RE never sees it) immediately followed by the
+# publication year. Only the single-year fallback below needs this: the
+# journal name/volume/page-range portion doesn't look like a year-range so
+# _CITATION_PAGE_RE (anchored on the FIRST year of a range) never fires on it.
+_CITATION_YEAR_TAIL_RE = re.compile(r"\d{2,5}\s*[–\-]\s*\d{2,5}\s*,\s*$")
+
+# Same idea but for the bare DOI-slug form with no comma at all, e.g.
+# ".../essd-14-4901-2022" — a number glued to the year by a lone hyphen.
+# Only fires when the glued number is NOT itself a plausible year, so a real
+# hyphen-joined study range ("1990-1991") is never caught by this.
+_TAIL_NUM_DASH_RE = re.compile(r"(?<!\d)(\d{1,6})\s*[–\-]\s*$")
+
+
+def _is_pagenum_glued_year(text: str, start: int) -> bool:
+    m = _TAIL_NUM_DASH_RE.search(text[max(0, start - 12):start])
+    if not m:
+        return False
+    n = int(m.group(1))
+    return not (1800 <= n <= 2039)
 
 # Substrings (matched WITHOUT word boundaries because PDF text often glues words
 # together, e.g. "thisstudy") that mark a range as the study's OWN period.
@@ -228,8 +264,9 @@ _STUDY_CUE = ("this study", "thisstudy", "study period", "studyperiod",
 # study periods. A singly-stated range next to one of these still counts.
 _PERIOD_CUE = ("during", "winter", "summer", "spring", "autumn", "expedition",
                "campaign", "cruise", "deployed", "deployment", "fieldwork",
-               "overwinter", "january", "february", "march", "april", "june",
-               "july", "august", "september", "october", "november", "december")
+               "overwinter", "collected", "sampled", "january", "february",
+               "march", "april", "june", "july", "august", "september",
+               "october", "november", "december")
 
 
 def _extract_time_range(text: str) -> tuple[int | None, int | None, str]:
@@ -415,7 +452,17 @@ _POLAR_PLACE_RE = re.compile(
 # study place that merely follows a "University"/"Institute" mention in prose.
 _AFFILIATION_RE = re.compile(
     r"(?:Institute|University|Department|Laborator|Observatory|College|"
-    r"Academy|Faculty|Division)[^.]{0,30},\s*[A-Za-z.\-]+,\s*$",
+    r"Academy|Faculty|Division|Survey)[^.]{0,30},\s*[A-Za-z.\-]+,\s*$",
+    re.IGNORECASE,
+)
+
+# Same address shape but only ONE comma deep — catches the CITY itself in
+# "Alfred Wegener Institute ..., Bremerhaven, Germany" (NER tags "Bremerhaven"
+# as its own GPE entity, sitting right after the institute name with no
+# second comma yet for _AFFILIATION_RE to anchor on).
+_AFFIL_CITY_RE = re.compile(
+    r"(?:Institute|University|Department|Laborator|Observatory|College|"
+    r"Academy|Faculty|Division|Survey)[^.]{0,30},\s*$",
     re.IGNORECASE,
 )
 
@@ -444,24 +491,47 @@ def _places_keywords(text: str) -> list[str]:
 # ── LLM variable extraction (pass 3 fallback) ────────────────────────────────
 
 _VARS_SYSTEM_PROMPT = """\
-You are a scientific data extraction assistant for polar/cryosphere research papers.
-Extract every physical or environmental variable that is measured, modelled, or reported.
+You are a scientific data extraction assistant for polar and cryosphere research papers.
+Your job is to extract EVERY measurable quantity that is reported, measured, modelled, or sampled.
 
 Return a JSON array ONLY — no prose before or after.
-Each object: {"name": "<plain English quantity name>", "unit": "<unit symbol as in paper>"}
+Each object: {"name": "<quantity name>", "unit": "<unit as it appears in the paper, or '-' if dimensionless>"}
 
-INCLUDE: temperature, ice thickness, wave height, salinity, concentration, velocity, flux, \
-extent, volume, pressure, snow depth, melt rate, discharge, albedo, reflectance, transmittance, \
-radiation, irradiance, wind speed, sea level, mass balance — anything quantified.
-Include BOTH directly measured quantities AND derived quantities (e.g. albedo derived from \
-upwelling/downwelling irradiance is a valid variable; include both "surface albedo" AND "irradiance").
-For dimensionless quantities (albedo, reflectance, fraction, index), use "-" as the unit.
-EXCLUDE: model names (WRF, ROMS, CESM, CFSv2), instrument names (pyranometer, radiometer), \
-station names, author names, equation numbers, figure panel labels, dataset names (CMIP6, ERA5).
-Use acronyms as the name when they are well-known (e.g. FSD, SIC, Hs, SST, SLP, SZA).
-If no clear physical variables are found, return [].
+INCLUDE all physical and environmental quantities:
+- Atmospheric: temperature, pressure, wind speed, humidity, radiation, albedo, cloud fraction
+- Cryosphere: ice thickness, ice velocity, mass balance, melt rate, snow depth, sea ice extent/concentration, ice discharge, accumulation rate, firn density
+- Ocean: salinity, sea level, ocean temperature, currents, wave height
+- Geochemical / geochronology (IMPORTANT — these appear in paleoclimate and dating papers):
+  * Cosmogenic nuclide concentrations: 10Be, 26Al, 36Cl, 3He, 21Ne — unit is typically atoms/g or 10^n atoms/g
+  * Isotope ratios: d18O, d13C, dD — unit is ‰
+  * Radiocarbon age (14C age) — unit ka or yr BP
+  * Exposure age — unit ka or yr
+  * Burial age, production rate, erosion rate, denudation rate
+  * Beryllium, Aluminum, Chlorine, Helium concentrations
+- Glaciology: bedrock elevation, surface elevation, ice sheet thickness, grounding line position, retreat rate, advance rate
+- General: concentration, flux, volume, area, distance, depth, elevation, velocity
+
+ALSO INCLUDE derived quantities, indices, ratios, and model outputs.
+If a unit is ambiguous or not shown in the text, skip that variable entirely — only include variables whose unit is clearly stated or is conventionally fixed (e.g. ‰ for isotope ratios, atoms/g for cosmogenic nuclides).
+For dimensionless quantities (albedo, reflectance, ratio, fraction) use "-".
+
+EXCLUDE ONLY: model names (WRF, ROMS, CESM), instrument brand names, author names, figure panel labels (a, b, c), pure geographic place names.
+
+Return [] ONLY if the text is entirely non-scientific (e.g. acknowledgements, references list, boilerplate).
 Output: JSON array only.\
 """
+
+
+def _clean_for_llm(text: str) -> str:
+    """Remove PDF font-encoding artifacts and normalise whitespace for LLM input."""
+    # Replace (cid:XX) artifacts — these are undecodable glyph IDs from PDF fonts,
+    # typically covering Greek letters, superscripts, subscripts, and special symbols.
+    # Replacing with a space preserves word boundaries without confusing the LLM.
+    text = re.sub(r'\(cid:\d+\)', ' ', text)
+    # Collapse runs of whitespace/newlines to single spaces so the LLM sees prose
+    text = re.sub(r'[ \t]+', ' ', text)
+    text = re.sub(r'\n{3,}', '\n\n', text)
+    return text.strip()
 
 
 def _vars_llm(text: str) -> list[dict]:
@@ -476,7 +546,10 @@ def _vars_llm(text: str) -> list[dict]:
         except Exception:
             pass
 
-    text_trimmed = _trim_refs(text)[:6000]
+    # Clean cid-artifacts BEFORE trimming refs so garbled text doesn't hide content
+    text_clean = _clean_for_llm(_trim_refs(text))
+    # Increased from 6000 → 10000 to cover more of the paper per call
+    text_trimmed = text_clean[:10000]
     if len(text_trimmed) < 150:
         return []
     try:
@@ -494,9 +567,10 @@ def _vars_llm(text: str) -> list[dict]:
                 {"role": "user",   "content": text_trimmed},
             ],
             temperature=0,
-            max_tokens=800,
+            max_tokens=1500,
         )
         raw = resp.choices[0].message.content or ""
+        print(f"[tabulator]   LLM raw   : {raw[:120].strip()!r}{'…' if len(raw) > 120 else ''}")
     except Exception as e:
         print(f"[tabulator]   LLM error : {e}")
         return []
@@ -600,6 +674,12 @@ def _places_ner(text: str) -> list[str]:
         if ent.label_ not in ("GPE", "LOC"):
             continue
         val = ent.text.strip()
+        # Skip places that are the tail of an author-affiliation address, e.g.
+        # "Alfred Wegener Institute, Bremerhaven, Germany" — same guard as
+        # _places_keywords; NER has no polar-place allowlist to filter these out.
+        _before_ent = doc.text[max(0, ent.start_char - 45):ent.start_char]
+        if _AFFILIATION_RE.search(_before_ent) or _AFFIL_CITY_RE.search(_before_ent):
+            continue
         _NER_STOP = frozenset({
             "Sect", "Figs", "Fig", "Tab", "Eq", "Ref", "Refs", "App",  # section/figure refs
             "Polygon", "Polygons", "Station", "Delta", "Source",        # geometry / generic nouns
@@ -721,7 +801,18 @@ def tabulate_paper(pdf_path: str | Path, compare_llm: bool = False) -> dict:
         print(f"[tabulator]   time      : {start}–{end}  ({tnote})")
     else:
         # Fall back to a compact cluster of single years before giving up.
-        singles = sorted(set(int(y) for y in _SINGLE_YEAR_RE.findall(section_text)))
+        # Skip years sitting right after a "<journal>, <vol>, <pages>," running
+        # citation footer — those are the paper's own publication year, not a
+        # data-collection year, and would otherwise leak in on every page.
+        singles_set: set[int] = set()
+        for _m in _SINGLE_YEAR_RE.finditer(section_text):
+            _before = section_text[max(0, _m.start() - 40):_m.start()]
+            if (_CITATION_YEAR_TAIL_RE.search(_before)
+                    or _CITATION_PAGE_RE.search(_before)
+                    or _is_pagenum_glued_year(section_text, _m.start())):
+                continue
+            singles_set.add(int(_m.group(1)))
+        singles = sorted(singles_set)
         if singles and singles[-1] - singles[0] <= 20:
             result["time_start"] = singles[0]
             result["time_end"] = singles[-1]
@@ -781,7 +872,8 @@ def tabulate_paper(pdf_path: str | Path, compare_llm: bool = False) -> dict:
                                      "thickness", "depth", "flux", "discharge"})
             if (name_lower in _STOP_NAMES
                     or name_lower in _SOLO_STOPS
-                    or first_word in _STOP_NAMES
+                    or name_lower in _GEO_NOUNS        # exact-match only for geo terms
+                    or first_word in _STOP_NAMES       # _STOP_NAMES no longer has "ice" etc.
                     or last_word in _STOP_NAMES
                     or (len(last_word) == 1 and last_word.isalpha())):
                 stop_skipped += 1
@@ -871,7 +963,7 @@ def tabulate_paper(pdf_path: str | Path, compare_llm: bool = False) -> dict:
         except Exception:
             pass
     azure_ready = bool(os.getenv("AZURE_OPENAI_KEY") and os.getenv("AZURE_OPENAI_ENDPOINT"))
-    run_llm = azure_ready and (compare_llm or heuristic_total == 0)
+    run_llm = azure_ready and (compare_llm or heuristic_total < 5)
     if run_llm:
         mode = "compare" if compare_llm and heuristic_total > 0 else "fallback"
         print(f"[tabulator]   pass 3    : LLM variable extraction ({mode})")
@@ -885,6 +977,26 @@ def tabulate_paper(pdf_path: str | Path, compare_llm: bool = False) -> dict:
         else:
             llm_input = section_text or full_text[:6000]
         llm_vars = _vars_llm(llm_input)
+
+        # If the first window yielded nothing, retry on a different region.
+        # Papers vary widely in structure — cosmogenic-dating / paleoclimate papers
+        # often describe their variables in the abstract/intro rather than in a
+        # labelled Methods block, so a second pass on the beginning of the paper
+        # catches what the post-intro window missed.
+        if not llm_vars and _section_fallback and len(full_text) > 25000:
+            print(f"[tabulator]   pass 3b   : 0 candidates — retrying with intro window [0:6000]")
+            llm_vars_b = _vars_llm(full_text[:6000])
+            if llm_vars_b:
+                llm_vars = llm_vars_b
+                print(f"[tabulator]   pass 3b   : {len(llm_vars)} candidate(s) from intro window")
+            else:
+                # One more attempt: the later results section
+                print(f"[tabulator]   pass 3c   : 0 candidates — retrying with results window [18000:24000]")
+                llm_vars_c = _vars_llm(full_text[18000:24000])
+                if llm_vars_c:
+                    llm_vars = llm_vars_c
+                    print(f"[tabulator]   pass 3c   : {len(llm_vars)} candidate(s) from results window")
+
         elapsed = time.time() - t0
 
         new_from_llm = 0
